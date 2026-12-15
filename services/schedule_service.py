@@ -1,11 +1,14 @@
 """Задача №9: получение и обновление расписания занятий."""
+import asyncio
+from contextlib import closing
 from datetime import date, datetime, timedelta
 import html
 import re
 
 import httpx
 
-from database import repository as repo
+from database import database
+from database.repository import get_lessons
 
 RASP_API_URL = 'https://rasp.dmami.ru/site/group'
 RASP_SOURCE = 'https://rasp.dmami.ru/'
@@ -30,7 +33,6 @@ _DAY_ALIASES = {
     'воскресенье': 6, 'вс': 6, 'sunday': 6, '7': 6,
 }
 
-# Официальная сетка звонков Московского Политеха.
 PAIR_TIMES = {
     '1': '09:00-10:30',
     '2': '10:40-12:10',
@@ -102,7 +104,11 @@ def _extract_rooms(item: dict) -> str:
     if cleaned:
         return ', '.join(cleaned)
     auds = item.get('auditories') or []
-    aud_titles = [_clean_html(a.get('title')) for a in auds if isinstance(a, dict) and _clean_html(a.get('title'))]
+    aud_titles = [
+        _clean_html(a.get('title'))
+        for a in auds
+        if isinstance(a, dict) and _clean_html(a.get('title'))
+    ]
     if aud_titles:
         return ', '.join(aud_titles)
     return _clean_html(item.get('location'))
@@ -117,7 +123,6 @@ def _format_subject(item: dict) -> str:
         parts.append(f'({lesson_type})')
     header = ' '.join(parts)
     if teacher:
-        # Если указано слишком много преподавателей (например, иностранный язык), сокращаем список.
         teachers = [t.strip() for t in teacher.split(',') if t.strip()]
         short_teacher = ', '.join(teachers[:2]) + (' и др.' if len(teachers) > 2 else '')
         return f'{header} — {short_teacher}' if header else short_teacher
@@ -130,13 +135,7 @@ def parse_rasp_payload(
     anchor_date: date | None = None,
     days_horizon: int = 14,
 ) -> list[dict]:
-    """Преобразовать JSON ответа ``rasp.dmami.ru`` в записи для таблицы ``schedule``.
-
-    Сохраняет два представления:
-    1. Точные ISO-даты на ближайшие ``days_horizon`` дней (с учётом ``df``..``dt``).
-    2. Записи по названию дня недели («Понедельник»..«Суббота») на основе текущей недели,
-       чтобы расписание продолжало работать офлайн и при запросе по дню недели.
-    """
+    """Преобразовать JSON ответа ``rasp.dmami.ru`` в строки таблицы ``schedule``."""
     if not isinstance(payload, dict) or payload.get('status') != 'ok':
         return []
     grid = payload.get('grid')
@@ -183,13 +182,11 @@ def parse_rasp_payload(
 
     records: list[dict] = []
     start_monday = base_date - timedelta(days=base_date.weekday())
-    # 1) Конкретные даты на текущей и следующей неделе (14 дней с понедельника текущей недели).
     for offset in range(max(days_horizon, 14)):
         cur_date = start_monday + timedelta(days=offset)
         for lesson in collect_for_date(cur_date):
             records.append({'group_number': group, 'day': cur_date.isoformat(), **lesson})
 
-    # 2) Записи по дням недели (текущая неделя; если на этой неделе день пуст — смотрим следующую).
     for weekday_idx in range(6):
         day_name = DAY_NAMES[weekday_idx]
         day_lessons = collect_for_date(start_monday + timedelta(days=weekday_idx))
@@ -199,6 +196,29 @@ def parse_rasp_payload(
             records.append({'group_number': group, 'day': day_name, **lesson})
 
     return records
+
+
+def _save_group_schedule_sync(group: str, lessons: list[dict]) -> None:
+    """Атомарно заменить расписание группы в SQLite, не трогая другие группы."""
+    clean_group = group.strip().upper()
+    with closing(database.connect(database.DB_PATH)) as conn, conn:
+        conn.execute('delete from schedule where group_number = ?', (clean_group,))
+        conn.executemany(
+            'insert into schedule (group_number, day, time, subject, room, source, is_demo) '
+            'values (?, ?, ?, ?, ?, ?, ?)',
+            [
+                (
+                    clean_group,
+                    str(item['day']).strip(),
+                    str(item['time']).strip(),
+                    str(item['subject']).strip(),
+                    str(item.get('room') or '').strip(),
+                    str(item.get('source') or '').strip(),
+                    1 if item.get('is_demo') else 0,
+                )
+                for item in lessons
+            ],
+        )
 
 
 async def _fetch_remote_payload(group: str) -> dict | None:
@@ -226,11 +246,7 @@ async def _fetch_remote_payload(group: str) -> dict | None:
 
 
 async def refresh_schedule(group: str, anchor_date: date | None = None) -> bool:
-    """Обновить расписание группы с официального портала ``rasp.dmami.ru``.
-
-    Возвращает ``True`` при успешном обновлении. При недоступности сайта или ошибке
-    возвращает ``False`` и **не стирает** ранее сохранённые в БД записи.
-    """
+    """Обновить расписание группы с официального сайта (не стирая старые данные при ошибке)."""
     if not isinstance(group, str) or not group.strip():
         return False
     clean_group = group.strip().upper()
@@ -245,36 +261,31 @@ async def refresh_schedule(group: str, anchor_date: date | None = None) -> bool:
     if not lessons:
         return False
 
-    await repo.save_lessons(clean_group, lessons)
+    await asyncio.to_thread(_save_group_schedule_sync, clean_group, lessons)
     return True
 
 
 async def _read_from_db(group: str, iso_date: str | None, weekday_name: str | None) -> list[dict]:
     if iso_date:
-        lessons = await repo.get_lessons(group, iso_date)
+        lessons = await get_lessons(group, iso_date)
         if lessons:
             return lessons
     if weekday_name:
-        lessons = await repo.get_lessons(group, weekday_name)
+        lessons = await get_lessons(group, weekday_name)
         if lessons:
             return lessons
     return []
 
 
 async def get_schedule(group: str, day: str) -> list[dict]:
-    """Получить расписание группы на указанную дату (``YYYY-MM-DD``) или день недели.
-
-    Сначала читает данные из локальной БД через ``get_lessons()``. Если записей для
-    группы ещё нет, пробует один раз подгрузить расписание с официального сайта через
-    ``refresh_schedule(group)`` и повторно читает из БД.
-    """
+    """Получить расписание группы на дату ``YYYY-MM-DD`` или день недели через ``get_lessons()``."""
     if not isinstance(group, str) or not group.strip() or not isinstance(day, str) or not day.strip():
         return []
     clean_group = group.strip().upper()
     iso_date, weekday_name, weekday_idx = resolve_day_info(day)
     if iso_date is None and weekday_idx is None and weekday_name is None:
         return []
-    if weekday_idx == 6:  # воскресенье
+    if weekday_idx == 6:
         return await _read_from_db(clean_group, iso_date, weekday_name)
 
     lessons = await _read_from_db(clean_group, iso_date, weekday_name)

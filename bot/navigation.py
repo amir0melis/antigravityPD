@@ -1,4 +1,4 @@
-"""Задача №4 (часть 2): интерфейс навигации по аудиториям и корпусам (по макету Miro)."""
+"""Задача №4 (часть 2): интерфейс навигации по аудиториям и корпусам."""
 import re
 
 from aiogram import F, Router
@@ -145,7 +145,6 @@ async def handle_room_query(message: Message, state: FSMContext) -> None:
         )
         return
 
-    # Найдено несколько аудиторий в разных корпусах -> предлагаем выбрать корпус кнопкой.
     buildings = [str(m['building']) for m in matches]
     await state.update_data(room_query=query, buildings=buildings)
     rows = [

@@ -1,243 +1,109 @@
-"""Задача №8: поиск релевантных записей в базе знаний по ключевым словам."""
+"""Задача №8: поиск проверенных записей для ИИ и раздела справок."""
 import re
+import unicodedata
 
-from database.repository import get_knowledge
+from database import repository
 
-MAX_RESULTS = 3
-MIN_SCORE = 3.5
 
-# Общеупотребительные и вопросительные слова, совпадение по которым само по себе
-# не делает запись подходящей (защита от случайных ответов на посторонние вопросы).
-_STOPWORDS = {
-    'а', 'без', 'более', 'будет', 'бы', 'был', 'была', 'были', 'было', 'быть',
-    'в', 'вам', 'вас', 'весь', 'во', 'вот', 'все', 'всё', 'всего', 'всех', 'вы',
-    'где', 'да', 'даже', 'для', 'до', 'его', 'ее', 'её', 'если', 'есть', 'еще',
-    'ещё', 'же', 'за', 'здесь', 'и', 'из', 'или', 'им', 'их', 'к', 'как', 'какая',
-    'какие', 'какой', 'каком', 'когда', 'кого', 'ком', 'кто', 'куда', 'ли', 'либо',
-    'мне', 'много', 'могу', 'может', 'можно', 'мой', 'мои', 'моя', 'моей', 'моем',
-    'мы', 'на', 'надо', 'наш', 'не', 'него', 'нее', 'неё', 'нет', 'ни', 'них', 'но',
-    'ну', 'нужно', 'о', 'об', 'один', 'он', 'она', 'они', 'оно', 'от', 'очень',
-    'по', 'под', 'после', 'почему', 'при', 'про', 'с', 'сам', 'свой', 'свои',
-    'свою', 'себя', 'сейчас', 'сколько', 'со', 'так', 'также', 'такой', 'там',
-    'тебе', 'тебя', 'тем', 'то', 'того', 'тоже', 'только', 'том', 'ты', 'у',
-    'уже', 'хочу', 'чем', 'через', 'что', 'чтобы', 'чей', 'эта', 'эти', 'это',
-    'этого', 'этой', 'этом', 'этот', 'эту', 'я', 'подскажи', 'скажи', 'расскажи',
-    'помоги', 'пожалуйста', 'привет', 'здравствуйте', 'университет', 'вуз', 'политех',
-}
-
-# Синонимы и разговорные сокращения студентов -> канонические корни/слова из БД.
-_SYNONYMS: dict[str, tuple[str, ...]] = {
-    'общаг': ('общежит',),
-    'общаж': ('общежит',),
-    'стипух': ('стипенд',),
-    'стипк': ('стипенд',),
-    'академ': ('академическ',),
-    'военкомат': ('арми', 'отсрочк', 'воинск'),
-    'военк': ('воинск', 'отсрочк'),
-    'призыв': ('отсрочк', 'арми'),
-    'матпомощ': ('материальн', 'помощ'),
-    'столовк': ('столов', 'буфет', 'ед', 'поест'),
-    'жрат': ('поест', 'столов', 'ед'),
-    'кушат': ('поест', 'столов', 'ед'),
-    'микроволновк': ('разогрет', 'микроволновк'),
-    'кампус': ('корпус', 'площадк'),
-    'адрес': ('корпус', 'наход'),
-    'доехат': ('добрат', 'доехат', 'маршрут'),
-    'проехат': ('добрат', 'маршрут'),
-    'коворкинг': ('библиотек', 'коворкинг', 'ноутбук'),
-    'врач': ('медпункт', 'медицинск'),
-    'болит': ('медпункт',),
-    'плохо': ('медпункт',),
-    'лк': ('личн', 'кабинет', 'лк'),
-    'лмс': ('lms',),
-    'хвост': ('пересдач', 'долг', 'задолженност'),
-    'долг': ('пересдач', 'долг', 'задолженност'),
-    'звонк': ('перв', 'пар', 'начина'),
-    'экзамен': ('сесси', 'экзаменацион'),
-    'сесси': ('сесси', 'зачетн', 'экзаменацион'),
-}
-
-_RUS_SUFFIX_RE = re.compile(
-    r'(иями|ями|ами|иях|ого|его|ому|ему|ыми|ими|ость|ости|ение|ения|ание|ания|'
-    r'ться|тся|ешь|ете|ать|ять|ить|ыть|ов|ев|ей|ий|ый|ой|ая|яя|ое|ее|ые|ие|'
-    r'ам|ям|ах|ях|ом|ем|ую|юю|у|ю|а|я|о|е|ы|и|ь)$'
+_WORDS = re.compile(r'[^\W_]+', re.UNICODE)
+_STOP_WORDS = frozenset('''
+    а без бы был была были было в вам вас весь во вот вы где да для до его
+    ее если есть еще же за зачем здесь и из или им их к как какая какие
+    какой когда кто куда ли мне мной мы на надо наш не него нее нет ни но
+    ну о об он она они оно от по под пожалуйста при про с со так там то
+    тоже тут ты у уже что чтобы это эта эти этот я мой моя мое мои можно
+    нужно нужен нужна нужны получить получать сделать узнать подскажите
+    расскажите какого какому каком каким какими какую каких кого кому кем
+    ком чего чем почему откуда сколько скольких должен должна должны
+    требуется заказать заказывать оформить оформлять подать подавать
+    находится находятся находиться расположен расположена расположены
+    расположено найти искать the a an and are as at be by can do for from how i in is it
+    of on or please that the this to what when where which who with you
+    get find request
+'''.split())
+_RUSSIAN_WORD = re.compile(r'[а-я]+')
+# Ограниченная нормализация окончаний, не полноценный морфологический анализ.
+# Длинные окончания проверяются первыми; короткие основы не сокращаются.
+_ENDINGS = (
+    'иями', 'ями', 'ами', 'иях', 'иям', 'ого', 'ему', 'ому', 'ыми', 'ими',
+    'ией', 'ия', 'ию', 'ие', 'ии', 'ий', 'ая', 'яя', 'ое', 'ее', 'ые',
+    'ый', 'ой', 'ую', 'юю', 'ых', 'их', 'ах', 'ях', 'ом', 'ем', 'ей',
+    'ов', 'ев', 'ам', 'ям', 'а', 'я', 'у', 'ю', 'ы', 'и', 'е', 'о',
 )
 
 
-def _normalize(text: object) -> str:
-    if not isinstance(text, str):
-        return ''
-    return text.lower().replace('ё', 'е').strip()
+def _stem(word: str) -> str:
+    if _RUSSIAN_WORD.fullmatch(word):
+        for ending in _ENDINGS:
+            if word.endswith(ending) and len(word) - len(ending) >= 4:
+                return word[:-len(ending)]
+    return word
 
 
-def _stem(token: str) -> str:
-    if token.isdigit() or len(token) <= 3:
-        return token
-    stemmed = _RUS_SUFFIX_RE.sub('', token)
-    return stemmed if len(stemmed) >= 3 else token[:4]
+def _terms(text: str) -> set[str]:
+    # NFC не превращает служебные символы вроде № в слова (NFKC даёт "No").
+    normalized = unicodedata.normalize('NFC', text).casefold().replace('ё', 'е')
+    return {_stem(word) for word in _WORDS.findall(normalized)
+            if (len(word) >= 2 or word.isdecimal()) and word not in _STOP_WORDS}
 
 
-def _tokenize(text: object, drop_stopwords: bool = True) -> list[str]:
-    norm = _normalize(text)
-    if not norm:
-        return []
-    raw_tokens = re.findall(r'[а-яa-z0-9]+(?:-[0-9]+[а-яa-z]?)?', norm)
-    tokens: list[str] = []
-    for tok in raw_tokens:
-        if drop_stopwords and tok in _STOPWORDS:
-            continue
-        if len(tok) == 1 and not tok.isdigit():
-            continue
-        tokens.append(tok)
-    return tokens
+def _text(value: object) -> str:
+    return value if isinstance(value, str) else ''
 
 
-def _stems_with_synonyms(tokens: list[str]) -> set[str]:
-    stems: set[str] = set()
-    for tok in tokens:
-        s = _stem(tok)
-        stems.add(s)
-        stems.add(tok)
-        for key, targets in _SYNONYMS.items():
-            if tok.startswith(key) or s.startswith(key):
-                stems.update(targets)
-    return stems
-
-
-def _stem_match(q_stem: str, doc_stems: set[str]) -> bool:
-    if q_stem in doc_stems:
-        return True
-    if len(q_stem) >= 4:
-        for ds in doc_stems:
-            if len(ds) >= 4 and (ds.startswith(q_stem) or q_stem.startswith(ds)):
-                return True
-    return False
-
-
-# Слова времени и общие слова («завтра», «сегодня», «неделя»), совпадения ТОЛЬКО по которым
-# недостаточно, чтобы считать посторонний вопрос («курс биткоина завтра») учебным.
-_WEAK_STEMS = {
-    'сегодн', 'завтр', 'недел', 'ден', 'врем', 'начал', 'конец',
-    'нов', 'друг', 'услуг', 'вопрос', 'ответ', 'данн', 'информац',
-}
-
-
-def _score_record(
-    q_norm: str,
-    q_tokens: list[str],
-    q_stems: set[str],
-    record: dict,
-) -> float:
-    question_norm = _normalize(record.get('question', ''))
-    answer_norm = _normalize(record.get('answer', ''))
-    raw_keywords = _normalize(record.get('keywords', ''))
-
-    if q_norm and len(q_norm) >= 5 and q_norm == question_norm.rstrip('?.'):
-        return 100.0
-
-    kw_phrases = [p.strip() for p in re.split(r'[,;]+', raw_keywords) if p.strip()]
-    kw_tokens = _tokenize(raw_keywords, drop_stopwords=True)
-    q_field_tokens = _tokenize(question_norm, drop_stopwords=True)
-    ans_tokens = _tokenize(answer_norm, drop_stopwords=True)
-
-    kw_stems = {_stem(t) for t in kw_tokens} | set(kw_tokens)
-    qf_stems = {_stem(t) for t in q_field_tokens} | set(q_field_tokens)
-    ans_stems = {_stem(t) for t in ans_tokens} | set(ans_tokens)
-
-    score = 0.0
-    matched_query_tokens = 0
-    strong_matches = 0
-
-    # Фразовые совпадения по ключевым словам («справка об обучении», «материальная помощь»).
-    for phrase in kw_phrases:
-        if len(phrase) >= 4 and ' ' in phrase and phrase in q_norm:
-            score += 6.0
-            strong_matches += 1
-
-    for tok in q_tokens:
-        tok_stem = _stem(tok)
-        is_weak = tok_stem in _WEAK_STEMS or tok in _WEAK_STEMS
-        weight = 0.35 if is_weak else 1.0
-
-        tok_variants = _stems_with_synonyms([tok])
-        hit_kw = any(_stem_match(v, kw_stems) for v in tok_variants)
-        hit_qf = any(_stem_match(v, qf_stems) for v in tok_variants)
-        hit_ans = any(_stem_match(v, ans_stems) for v in tok_variants)
-
-        if hit_kw or hit_qf or hit_ans:
-            matched_query_tokens += 1
-            if not is_weak:
-                strong_matches += 1
-        if hit_kw:
-            score += 3.5 * weight
-        if hit_qf:
-            score += 2.5 * weight
-        elif hit_ans:
-            score += 1.0 * weight
-
-        # Точное совпадение номера аудитории/формы («1307», «н-514», «а-107»).
-        if any(ch.isdigit() for ch in tok) and (tok in kw_stems or tok in qf_stems or tok in ans_stems):
-            score += 3.0
-            strong_matches += 1
-
-    if matched_query_tokens == 0 or strong_matches == 0:
-        return 0.0
-
-    # Если в запросе 3+ значимых слова, а совпало только одно без фразы — требуем уверенный хит в keywords и question.
-    coverage = matched_query_tokens / max(len(q_tokens), 1)
-    if len(q_tokens) >= 3 and matched_query_tokens == 1 and score < 5.5:
-        return 0.0
-
-    if matched_query_tokens >= 2:
-        score += 2.0 * coverage
-
-    return round(score, 3)
+def _keyword_terms(value: object) -> set[str]:
+    if isinstance(value, (list, tuple)):
+        value = ' '.join(item for item in value if isinstance(item, str))
+    return _terms(_text(value))
 
 
 async def search_knowledge(question: str, category: str | None = None) -> list[dict]:
-    """Найти до трёх наиболее подходящих записей базы знаний с источниками.
+    """Вернуть до трёх записей с ответом и источником, не изменяя их.
 
-    Возвращает ``[]``, если запрос пустой, посторонний или совпадение слишком слабое.
+    Ищем только в keywords и question: случайное слово внутри длинного
+    ответа не должно делать запись релевантной. Совпадения в keywords
+    имеют больший вес. При равном весе сохраняется порядок из БД.
+    Номера сравниваются целиком: запись про 1305 не отвечает на вопрос
+    про 1307. Точное совпадение номера приоритетнее общей инструкции.
+    Ошибки репозитория передаются вызывающему коду, а не скрываются за [].
     """
-    if not isinstance(question, str) or not question.strip():
+    if not isinstance(question, str):
+        raise TypeError('question must be a string')
+    if category is not None:
+        if not isinstance(category, str):
+            raise TypeError('category must be a string or None')
+        category = category.strip().casefold()
+        if not category:
+            raise ValueError('category must not be blank')
+
+    query = _terms(question)
+    query_words = {term for term in query if term.isalpha()}
+    query_identifiers = query - query_words
+    if not query_words:
         return []
 
-    q_norm = _normalize(question)
-    q_tokens = _tokenize(q_norm, drop_stopwords=True)
-    if not q_tokens:
-        return []
-
-    records = await get_knowledge(category=category)
-    if not records:
-        return []
-
-    q_stems = _stems_with_synonyms(q_tokens)
-    scored: list[tuple[float, int, dict]] = []
-    for idx, rec in enumerate(records):
-        if not isinstance(rec, dict):
+    records = await repository.get_knowledge(category)
+    ranked = []
+    for record in records:
+        if category is not None and _text(record.get('category')).strip().casefold() != category:
             continue
-        score = _score_record(q_norm, q_tokens, q_stems, rec)
-        if score >= MIN_SCORE:
-            scored.append((score, -idx, rec))
+        if not _text(record.get('answer')).strip() or not _text(record.get('source')).strip():
+            continue
+        keyword_terms = _keyword_terms(record.get('keywords'))
+        question_terms = _terms(_text(record.get('question')))
+        keyword_matches = query_words & keyword_terms
+        question_matches = query_words & question_terms
+        score = 3 * len(keyword_matches) + len(question_matches)
+        if not score:
+            continue
+        record_identifiers = {term for term in keyword_terms | question_terms
+                              if not term.isalpha()}
+        if query_identifiers and record_identifiers and not query_identifiers <= record_identifiers:
+            continue
+        # Номер уточняет совпадение по теме, но сам по себе не доказывает
+        # релевантность: автобус 1307 не должен находить аудиторию 1307.
+        identifier_matches = len(query_identifiers & record_identifiers)
+        ranked.append((identifier_matches, score, record))
 
-    if not scored:
-        return []
-
-    scored.sort(reverse=True)
-    top_score = scored[0][0]
-    # Отсекаем заведомо слабый «шум» относительно лидера.
-    threshold = max(MIN_SCORE, top_score * 0.45)
-    selected = [rec for score, _, rec in scored if score >= threshold][:MAX_RESULTS]
-    return [
-        {
-            'id': r.get('id'),
-            'category': r.get('category'),
-            'question': r.get('question'),
-            'answer': r.get('answer'),
-            'keywords': r.get('keywords', ''),
-            'source': r.get('source', ''),
-            'checked_at': r.get('checked_at'),
-            'is_demo': bool(r.get('is_demo', False)),
-        }
-        for r in selected
-    ]
+    ranked.sort(key=lambda item: item[:2], reverse=True)
+    return [record for _, _, record in ranked[:3]]

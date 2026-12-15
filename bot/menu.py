@@ -68,7 +68,7 @@ async def render_screen(
     reply_markup: InlineKeyboardMarkup | None = None,
     prefer_edit: bool = True,
 ) -> None:
-    """Единый помощник отрисовки экрана (редактирует сообщение по кнопке или шлёт новое)."""
+    """Отрисовать экран (редактирует текущее сообщение по кнопке или отправляет новое)."""
     if isinstance(target, CallbackQuery):
         msg = target.message
         if isinstance(msg, Message):
@@ -126,7 +126,7 @@ async def start(message: Message, state: FSMContext) -> None:
         await message.answer(
             f'{greeting}\n\n'
             'Я — твой Студенческий ассистент «Учёба без квеста».\n'
-            'Для начала напиши номер своей учебной группы (например, 261-324 или DEMO), '
+            'Для начала напиши номер своей учебной группы (например, 261-324 или 241-321), '
             'чтобы я запомнил её для расписания:',
             reply_markup=kb,
         )
@@ -190,7 +190,7 @@ async def ask_group(callback: CallbackQuery, state: FSMContext) -> None:
     await render_screen(
         callback,
         f'👥 Смена учебной группы\n\n{current_note}'
-        'Введи номер группы в формате 261-324 (или DEMO для демонстрационного расписания):',
+        'Введи номер группы (например, 261-324 или 241-321):',
         reply_markup=back_keyboard(),
     )
 
@@ -201,7 +201,7 @@ async def process_group_input(message: Message, state: FSMContext) -> None:
     if not raw or not _is_valid_group(raw):
         await message.answer(
             '⚠️ Некорректный формат номера группы.\n'
-            'Введи номер с дефисом, например: 261-324 (или DEMO для теста):',
+            'Введи номер с дефисом, например: 261-324:',
             reply_markup=back_keyboard(),
         )
         return

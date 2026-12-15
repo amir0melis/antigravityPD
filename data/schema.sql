@@ -70,7 +70,13 @@ create table if not exists academic(
 	constraint chk_required_points check (required_points>=0 and required_points <= max_points),
 	constraint chk_max_points check (max_points >= 0)
 );
+-- Indexes
 
+CREATE INDEX IF NOT EXISTS idx_schedule_group_day
+ON schedule(group_number, day);
+
+CREATE INDEX IF NOT EXISTS idx_knowledge_category
+ON knowledge(category);
 
 
 

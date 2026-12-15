@@ -6,8 +6,6 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from bot.menu import back_keyboard, render_screen
 from services.academic_service import (
-    DEFAULT_MAX_POINTS,
-    DEFAULT_REQUIRED_POINTS,
     calculate_points,
     get_academic_summary,
     get_student_points,
@@ -16,11 +14,25 @@ from services.academic_service import (
 
 router = Router()
 
+DEFAULT_REQUIRED_POINTS = 60
+DEFAULT_MAX_POINTS = 100
+ABSOLUTE_MAX_POINTS = 1000
+
+PASSING_NOTE = (
+    'Балльный порог сам по себе не гарантирует зачёт: учитываются также '
+    'обязательные задания и требования рабочей программы дисциплины.'
+)
+
 
 class AcademicState(StatesGroup):
     waiting_subject = State()
     waiting_points = State()
     waiting_quick_calc = State()
+
+
+def _clean_num(value: float) -> int | float:
+    rounded = round(float(value), 2)
+    return int(rounded) if rounded.is_integer() else rounded
 
 
 def _progress_bar(current: float, maximum: float, width: int = 10) -> str:
@@ -50,9 +62,8 @@ def _academic_keyboard(has_subjects: bool, detailed: bool = False) -> InlineKeyb
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _format_summary_screen(summary: dict, detailed: bool = False) -> str:
-    subjects = summary.get('subjects') or []
-    if not subjects:
+def _format_summary_screen(items: list[dict], summary: dict, detailed: bool = False) -> str:
+    if not items:
         return (
             '📊 Мои баллы за семестр\n\n'
             'У тебя пока не добавлено ни одной дисциплины.\n'
@@ -61,39 +72,49 @@ def _format_summary_screen(summary: dict, detailed: bool = False) -> str:
         )
 
     lines = ['📊 Твои баллы за семестр\n']
-    for item in subjects:
-        cur = item['current']
-        req = item['required']
-        mx = item['maximum']
-        missing = item['missing']
-        bar = _progress_bar(cur, mx)
-        status = '✅ порог набран' if item['threshold_reached'] else f'⏳ до порога ещё {missing}'
-        lines.append(f'📘 {item["subject"]}: {cur} / {mx}\n{bar} {item["progress_percent"]}% ({status})')
+    total_missing = 0.0
+    for item in items:
+        cur = _clean_num(item['current_points'])
+        req = _clean_num(item['required_points'])
+        mx = _clean_num(item['max_points'])
+        calc = calculate_points(float(cur), float(req))
+        missing = _clean_num(calc['missing'])
+        total_missing += float(missing)
+        pct = round((float(cur) / float(mx)) * 100, 1) if mx > 0 else 0.0
+        bar = _progress_bar(float(cur), float(mx))
+        status = '✅ порог набран' if float(cur) >= float(req) else f'⏳ до порога ещё {missing}'
+        lines.append(f'📘 {item["subject"]}: {cur} / {mx}\n{bar} {pct}% ({status})')
         if detailed:
             lines.append(f'   Порог зачёта: {req} из {mx} баллов')
 
+    tot_pts = _clean_num(summary.get('total_points', 0))
+    tot_max = _clean_num(summary.get('total_maximum', 0))
+    tot_subj = summary.get('total_subjects', len(items))
+    done_subj = summary.get('completed_subjects', 0)
+    avg_pct = summary.get('progress', 0)
+
     lines.append(
-        f'\nИтого: {summary["total_current"]} из {summary["total_maximum"]} '
-        f'({summary["average_percent"]}%)\n'
-        f'Порог достигнут: {summary["reached_count"]} из {summary["subjects_count"]} дисц.'
+        f'\nИтого: {tot_pts} из {tot_max} ({avg_pct}%)\n'
+        f'Порог достигнут: {done_subj} из {tot_subj} дисц.'
     )
-    if summary['total_missing'] > 0:
-        lines.append(f'Суммарно до порогов не хватает: {summary["total_missing"]} балл.')
-    lines.append(f'\nℹ️ {summary["note"]}')
+    if total_missing > 0:
+        lines.append(f'Суммарно до порогов не хватает: {_clean_num(total_missing)} балл.')
+    lines.append(f'\nℹ️ {PASSING_NOTE}')
     return '\n'.join(lines)
 
 
-def _parse_points_input(raw: str) -> tuple[float, float, float]:
-    """Разобрать ввод вида: ``42`` | ``42 60`` | ``42 60 100`` (также через ``/`` или ``,``)."""
+def _parse_points_input(raw: str) -> tuple[int | float, int | float, int | float]:
     cleaned = raw.replace(',', '.').replace(';', ' ').replace('/', ' ')
     parts = [p for p in cleaned.split() if p]
     if not parts or len(parts) > 3:
         raise ValueError('Введи от одного до трёх чисел: баллы [порог] [максимум]')
     nums = [float(p) for p in parts]
     current = nums[0]
-    required = nums[1] if len(nums) >= 2 else DEFAULT_REQUIRED_POINTS
-    maximum = nums[2] if len(nums) == 3 else max(DEFAULT_MAX_POINTS, required)
-    return current, required, maximum
+    required = nums[1] if len(nums) >= 2 else float(DEFAULT_REQUIRED_POINTS)
+    maximum = nums[2] if len(nums) == 3 else max(float(DEFAULT_MAX_POINTS), required)
+    if maximum > ABSOLUTE_MAX_POINTS:
+        raise ValueError(f'Максимум не может превышать {ABSOLUTE_MAX_POINTS}')
+    return _clean_num(current), _clean_num(required), _clean_num(maximum)
 
 
 async def _show_academic_home(callback: CallbackQuery, state: FSMContext, detailed: bool = False) -> None:
@@ -102,6 +123,7 @@ async def _show_academic_home(callback: CallbackQuery, state: FSMContext, detail
     if not user:
         return
     try:
+        items = await get_student_points(user.id)
         summary = await get_academic_summary(user.id)
     except Exception:
         await render_screen(
@@ -111,8 +133,8 @@ async def _show_academic_home(callback: CallbackQuery, state: FSMContext, detail
         )
         return
 
-    text = _format_summary_screen(summary, detailed=detailed)
-    kb = _academic_keyboard(has_subjects=bool(summary['subjects_count']), detailed=detailed)
+    text = _format_summary_screen(items, summary, detailed=detailed)
+    kb = _academic_keyboard(has_subjects=bool(items), detailed=detailed)
     await render_screen(callback, text, reply_markup=kb)
 
 
@@ -160,7 +182,7 @@ async def pick_existing_subject(callback: CallbackQuery, state: FSMContext) -> N
     await state.update_data(existing_subjects=[it['subject'] for it in items])
     rows = [
         [InlineKeyboardButton(
-            text=f'📘 {it["subject"]} ({it["current"]}/{it["maximum"]})',
+            text=f'📘 {it["subject"]} ({_clean_num(it["current_points"])}/{_clean_num(it["max_points"])})',
             callback_data=f'acad:pick:{idx}',
         )]
         for idx, it in enumerate(items)
@@ -239,7 +261,8 @@ async def receive_subject_points(message: Message, state: FSMContext) -> None:
 
     try:
         current, required, maximum = _parse_points_input(raw)
-        saved = await update_points(user.id, subject, current, required, maximum)
+        await update_points(user.id, subject, current, required, maximum)
+        calc = calculate_points(float(current), float(required))
     except ValueError as exc:
         await message.answer(
             f'⚠️ {exc}.\n'
@@ -255,20 +278,23 @@ async def receive_subject_points(message: Message, state: FSMContext) -> None:
         return
 
     await state.clear()
-    bar = _progress_bar(saved['current'], saved['maximum'])
-    if saved['threshold_reached']:
-        verdict = '✅ Балльный порог достигнут!'
-    else:
-        verdict = f'⏳ До порога ({saved["required"]}) не хватает: {saved["missing"]} балл.'
+    bar = _progress_bar(float(current), float(maximum))
+    pct = round((float(current) / float(maximum)) * 100, 1) if maximum > 0 else 0.0
+    missing = _clean_num(calc['missing'])
+    verdict = (
+        '✅ Балльный порог достигнут!'
+        if float(current) >= float(required)
+        else f'⏳ До порога ({required}) не хватает: {missing} балл.'
+    )
 
     summary = await get_academic_summary(user.id)
     await message.answer(
-        f'💾 Сохранено: {saved["subject"]}\n'
-        f'Баллы: {saved["current"]} из {saved["maximum"]} ({saved["progress_percent"]}%)\n'
+        f'💾 Сохранено: {subject}\n'
+        f'Баллы: {current} из {maximum} ({pct}%)\n'
         f'{bar}\n'
         f'{verdict}\n\n'
-        f'ℹ️ {saved["note"]}',
-        reply_markup=_academic_keyboard(has_subjects=bool(summary['subjects_count'])),
+        f'ℹ️ {PASSING_NOTE}',
+        reply_markup=_academic_keyboard(has_subjects=bool(summary.get('total_subjects'))),
     )
 
 
@@ -288,8 +314,8 @@ async def prompt_quick_calculator(callback: CallbackQuery, state: FSMContext) ->
 async def handle_quick_calculator(message: Message, state: FSMContext) -> None:
     raw = (message.text or '').strip()
     try:
-        current, required, maximum = _parse_points_input(raw)
-        calc = calculate_points(current, required, maximum=maximum)
+        current, required, _ = _parse_points_input(raw)
+        calc = calculate_points(float(current), float(required))
     except ValueError as exc:
         await message.answer(
             f'⚠️ {exc}.\nВведи два числа через пробел, например: 42 60',
@@ -298,14 +324,15 @@ async def handle_quick_calculator(message: Message, state: FSMContext) -> None:
         return
 
     await state.clear()
+    missing = _clean_num(calc['missing'])
     verdict = (
         '✅ Порог уже набран.'
-        if calc['threshold_reached']
-        else f'⏳ До порога не хватает: {calc["missing"]} балл.'
+        if float(current) >= float(required)
+        else f'⏳ До порога не хватает: {missing} балл.'
     )
     await message.answer(
-        f'🧮 Расчёт: {calc["current"]} баллов при пороге {calc["required"]}\n'
+        f'🧮 Расчёт: {current} баллов при пороге {required}\n'
         f'{verdict}\n\n'
-        f'ℹ️ {calc["note"]}',
+        f'ℹ️ {PASSING_NOTE}',
         reply_markup=back_keyboard('academic'),
     )

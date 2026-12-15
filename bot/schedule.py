@@ -64,9 +64,9 @@ def _format_lessons_block(lessons: list[dict]) -> str:
     return '\n\n'.join(lines)
 
 
-def _demo_banner(lessons: list[dict]) -> str:
+def _source_banner(lessons: list[dict]) -> str:
     if any(item.get('is_demo') for item in lessons):
-        return '\n\n⚠️ Показаны демонстрационные данные (группа DEMO).'
+        return '\n\n⚠️ Показаны демонстрационные данные.'
     sources = {str(item.get('source') or '').strip() for item in lessons if item.get('source')}
     if sources:
         return f'\n\n🔗 Источник: {", ".join(sorted(sources))}'
@@ -98,17 +98,16 @@ async def _render_day_schedule(
         else:
             body = (
                 'На выбранный день занятий не найдено.\n'
-                'Если ты только что указал группу — нажми «🔄 Обновить» или проверь номер группы.'
+                'Нажми «🔄 Обновить» или проверь номер группы (например, 261-324).'
             )
         await render_screen(callback, header + body, reply_markup=schedule_keyboard(mode))
         return
 
-    body = _format_lessons_block(lessons) + _demo_banner(lessons)
+    body = _format_lessons_block(lessons) + _source_banner(lessons)
     await render_screen(callback, header + body, reply_markup=schedule_keyboard(mode))
 
 
 async def _render_week_schedule(callback: CallbackQuery, group: str, today: date) -> None:
-    # Если сегодня воскресенье — показываем наступающую учебную неделю с понедельника.
     if today.weekday() == 6:
         monday = today + timedelta(days=1)
     else:
@@ -145,12 +144,11 @@ async def _render_week_schedule(callback: CallbackQuery, group: str, today: date
     if not day_blocks:
         body = (
             'На эту неделю занятий в базе не найдено.\n'
-            'Проверь номер группы или нажми «🔄 Обновить» для загрузки с сайта.'
+            'Проверь номер группы (например, 261-324) или нажми «🔄 Обновить».'
         )
     else:
-        body = '\n\n'.join(day_blocks) + _demo_banner(all_lessons)
+        body = '\n\n'.join(day_blocks) + _source_banner(all_lessons)
 
-    # Ограничение длины сообщения Telegram (4096 символов).
     full_text = header + body
     if len(full_text) > 4000:
         full_text = full_text[:3990] + '\n…'
@@ -169,7 +167,7 @@ async def _handle_schedule_view(callback: CallbackQuery, mode: str) -> None:
             callback,
             '📅 Расписание занятий\n\n'
             'Чтобы смотреть расписание, сначала укажи номер своей учебной группы '
-            '(например, 261-324 или DEMO):',
+            '(например, 261-324 или 241-321):',
             reply_markup=_no_group_keyboard(),
         )
         return
@@ -209,8 +207,9 @@ async def refresh_group_schedule(callback: CallbackQuery) -> None:
     ok = await refresh_schedule(group, anchor_date=moscow_today())
     if ok:
         await callback.answer('Расписание обновлено с сайта вуза')
-    elif group.upper() == 'DEMO':
-        await callback.answer('Для группы DEMO используется встроенное демо-расписание')
     else:
-        await callback.answer('Сайт расписания недоступен или группа не найдена — показаны данные из БД', show_alert=True)
+        await callback.answer(
+            'Сайт расписания недоступен или группа не найдена — показаны данные из БД',
+            show_alert=True,
+        )
     await _handle_schedule_view(callback, mode)
